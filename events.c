@@ -56,9 +56,10 @@ void __ge_happened(const session_event *e){
 		.type = types[e->what],
 		.window = w,
 		.key = (e->what == SESSION_EVENT_KEY) ? e->number : 0,
+		.again = e->what == SESSION_EVENT_KEY && e->pressed == SESSION_KEY_AGAIN,
 		.character = (e->what == SESSION_EVENT_KEY && e->pressed) ? character_of(e->number, e->modifiers) : 0,
 		.button = (e->what == SESSION_EVENT_BUTTON) ? e->number : 0,
-		.pressed = e->pressed,
+		.pressed = e->pressed != 0,
 		.x = e->x,
 		.y = e->y,
 		.modifiers = e->modifiers,
@@ -97,8 +98,13 @@ void __ge_forget(const ge_window *w){
 
 bool ge_wait(ge_event *event){
 	while(first == NULL){
-		if(!__ge_receive()){
+		bool other = false;
+		if(!__ge_receive(&other)){
 			return false;
+		}
+		if(other){
+			*event = (ge_event){ .type = GE_OTHER };
+			return true;
 		}
 	}
 	struct kept *k = first;
