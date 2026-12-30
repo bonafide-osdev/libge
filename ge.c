@@ -16,6 +16,7 @@
 
 #define TRIES 200 // (each is TRY_TIME later)
 #define TRY_TIME 25000 // (microseconds)
+#define MESSAGE_MOST 16384 // (no more than this can wait for us)
 #define SAME_ROWS 4 // fewer rows than this that are all one colour aren't worth a packet
 
 static cap_id session = { CAP_ALL };
@@ -32,25 +33,50 @@ static void lost(void){
 	}
 }
 
-bool __ge_receive(void){
-	union {
-		graphics_packet header;
-		session_event event;
-	} p;
-	cap_id from = session;
+union packet {
+	graphics_packet header;
+	session_event event;
+};
+static void (*others)(cap_id from, const void *message, size_t size) = NULL;
+static void *message = NULL; // (for those)
+
+bool ge_others(void (*other)(cap_id from, const void *message, size_t size)){
+	if(message == NULL && (message = malloc(MESSAGE_MOST)) == NULL){
+		return false;
+	}
+	others = other;
+	return true;
+}
+
+bool __ge_receive(bool *other){
+	union packet ours, *p = &ours;
+	const bool all = other != NULL && others != NULL;
+	cap_id from = all ? (cap_id){ CAP_ALL } : session;
 	if(session.id == CAP_ALL){
 		return false;
 	}
-	const size_t size = ipc_recv(&from, &p, sizeof(p), NULL, 0, true);
+	if(all){
+		p = message;
+	}
+	const size_t size = ipc_recv(&from, p, all ? MESSAGE_MOST : sizeof(*p), NULL, 0, true);
+	if(all && from.id != session.id){
+		if(from.id == CAP_ALL){
+			yield(); // (NPM's doesn't wait)
+		}else{
+			others(from, p, size);
+			*other = true;
+		}
+		return true;
+	}
 	if(size == 0){
 		lost();
 		return false;
 	}
-	if(size == sizeof(p.header) && p.header.type == GRAPHICS_TAKEN){
+	if(size == sizeof(p->header) && p->header.type == GRAPHICS_TAKEN){
 		waiting--;
-	}else if(size == sizeof(p.event) && p.header.type == SESSION_EVENT){
+	}else if(size == sizeof(p->event) && p->header.type == SESSION_EVENT){
 		graphics_packet taken = { GRAPHICS_TAKEN, 0 };
-		__ge_happened(&p.event);
+		__ge_happened(&p->event);
 		if(!ipc_reply(session, &taken, sizeof(taken), NULL, 0)){
 			lost();
 			return false;
@@ -65,7 +91,7 @@ static void say(u32 type, void *packet, size_t size){
 	header->type = type;
 	header->data_length = size - sizeof(*header);
 	while(waiting >= SESSION_WAITING){
-		if(!__ge_receive()){
+		if(!__ge_receive(NULL)){
 			return;
 		}
 	}
