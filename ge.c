@@ -36,7 +36,11 @@ static void lost(void){
 union packet {
 	graphics_packet header;
 	session_event event;
+	session_text text;
+	u8 room[sizeof(session_text) + SESSION_TEXT];
 };
+static union packet *pasted = NULL; // where the answer to SESSION_PASTE goes (NULL: we didn't ask)
+static bool pasted_ok;
 static void (*others)(cap_id from, const void *message, size_t size) = NULL;
 static void *message = NULL; // (for those)
 
@@ -49,7 +53,8 @@ bool ge_others(void (*other)(cap_id from, const void *message, size_t size)){
 }
 
 bool __ge_receive(bool *other){
-	union packet ours, *p = &ours;
+	static union packet ours;
+	union packet *p = &ours;
 	const bool all = other != NULL && others != NULL;
 	cap_id from = all ? (cap_id){ CAP_ALL } : session;
 	if(session.id == CAP_ALL){
@@ -58,7 +63,7 @@ bool __ge_receive(bool *other){
 	if(all){
 		p = message;
 	}
-	const size_t size = ipc_recv(&from, p, all ? MESSAGE_MOST : sizeof(*p), NULL, 0, true);
+	const size_t size = ipc_recv(&from, p, all ? MESSAGE_MOST : sizeof(ours), NULL, 0, true);
 	if(all && from.id != session.id){
 		if(from.id == CAP_ALL){
 			yield(); // (NPM's doesn't wait)
@@ -81,6 +86,10 @@ bool __ge_receive(bool *other){
 			lost();
 			return false;
 		}
+	}
+	if(pasted != NULL && size >= sizeof(p->text) && p->header.type == SESSION_PASTED && size <= sizeof(ours)){
+		memcpy(pasted, p, size);
+		pasted_ok = true;
 	}
 	return true;
 }
@@ -308,4 +317,63 @@ void ge_changed(ge_window *w, int x, int y, int width, int height){
 
 void ge_show(ge_window *w){
 	say_about(SESSION_SHOW, w);
+}
+
+// ---- Copying ----
+bool ge_copy(const char *text, size_t length){
+	static union packet p;
+	size_t at = 0;
+	if(length > SESSION_COPY_MAX){
+		return false;
+	}
+	do{
+		const size_t size = (length - at < SESSION_TEXT) ? length - at : SESSION_TEXT;
+		p.text.number = 0;
+		p.text.total = length;
+		p.text.at = at;
+		memcpy(p.text.text, text + at, size);
+		say(SESSION_COPY, &p, sizeof(p.text) + size);
+		at += size;
+	}while(at < length);
+	return true;
+}
+
+// The text from here on. (Whatever else happens until it comes is kept for ge_wait.) Returns how much of it there is
+static size_t ask_text(union packet *answer, u32 at){
+	session_paste m = { .at = at };
+	pasted = answer;
+	pasted_ok = false;
+	say(SESSION_PASTE, &m, sizeof(m));
+	while(!pasted_ok && __ge_receive(NULL)){
+	}
+	pasted = NULL;
+	return pasted_ok ? answer->header.data_length - (sizeof(session_text) - sizeof(graphics_packet)) : 0;
+}
+
+char *ge_paste(void){
+	static union packet p;
+	char *text = NULL;
+	size_t have = 0, size;
+	u32 number = 0, total = 0;
+	while((size = ask_text(&p, have)) > 0){
+		if(have > 0 && (p.text.number != number || p.text.total != total)){ // (something else was copied since the last of these)
+			free(text);
+			text = NULL;
+			have = 0;
+			continue;
+		}
+		number = p.text.number;
+		total = p.text.total;
+		if(p.text.at != have || size > total - have || (text == NULL && (text = malloc((size_t)total + 1)) == NULL)){
+			break;
+		}
+		memcpy(text + have, p.text.text, size);
+		have += size;
+		if(have == total){
+			text[have] = '\0';
+			return text;
+		}
+	}
+	free(text);
+	return NULL;
 }
