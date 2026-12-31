@@ -259,6 +259,11 @@ void ge_limits(ge_window *w, u32 least_width, u32 least_height, u32 most_width, 
 	say(SESSION_LIMITS, &m, sizeof(m));
 }
 
+void ge_full(ge_window *w, bool full){
+	session_full m = { .window = w->number, .full = full };
+	say(SESSION_FULL, &m, sizeof(m));
+}
+
 // ---- What's in them ----
 struct part {
 	int x, y, width, height;
