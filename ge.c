@@ -17,12 +17,17 @@
 #define TRIES 200 // (each is TRY_TIME later)
 #define TRY_TIME 25000 // (microseconds)
 #define MESSAGE_MOST 16384 // (no more than this can wait for us)
+#define WORTH_SHARING (4 * SESSION_PIXELS) // fewer pixels than this are quick enough in packets
 #define SAME_ROWS 4 // fewer rows than this that are all one colour aren't worth a packet
 
 static cap_id session = { CAP_ALL };
 static int waiting = 0; // how many packets it hasn't taken yet
 static u32 screen_width, screen_height;
 static ge_window *windows = NULL;
+static bool asked = false; // to share memory
+static cap_id shared_cap;
+static u8 *shared = NULL; // (NULL: we don't)
+static u32 slot = 0; // which is next
 static u32 next_number = 1;
 
 // ---- Talking to it ----
@@ -31,12 +36,18 @@ static void lost(void){
 		cap_destroy(session);
 		session.id = CAP_ALL;
 	}
+	if(shared != NULL){
+		cap_destroy(shared_cap);
+		shared = NULL;
+	}
+	asked = false;
 }
 
 union packet {
 	graphics_packet header;
 	session_event event;
 	session_text text;
+	graphics_shared shared;
 	u8 room[sizeof(session_text) + SESSION_TEXT];
 };
 static union packet *pasted = NULL; // where the answer to SESSION_PASTE goes (NULL: we didn't ask)
@@ -87,6 +98,10 @@ bool __ge_receive(bool *other){
 			return false;
 		}
 	}
+	if(size == sizeof(p->shared) && p->header.type == GRAPHICS_SHARED && shared == NULL){
+		shared = graphics_shared_memory(&p->shared);
+		shared_cap = p->shared.cap;
+	}
 	if(pasted != NULL && size >= sizeof(p->text) && p->header.type == SESSION_PASTED && size <= sizeof(ours)){
 		memcpy(pasted, p, size);
 		pasted_ok = true;
@@ -94,15 +109,23 @@ bool __ge_receive(bool *other){
 	return true;
 }
 
+// Wait until we can send it another packet
+static bool wait_for_room(void){
+	while(waiting >= SESSION_WAITING){
+		if(!__ge_receive(NULL)){
+			return false;
+		}
+	}
+	return session.id != CAP_ALL;
+}
+
 // Send it a packet, once there's room for it. (The header's filled in here)
 static void say(u32 type, void *packet, size_t size){
 	graphics_packet *header = packet;
 	header->type = type;
 	header->data_length = size - sizeof(*header);
-	while(waiting >= SESSION_WAITING){
-		if(!__ge_receive(NULL)){
-			return;
-		}
+	if(!wait_for_room()){
+		return;
 	}
 	if(session.id != CAP_ALL){
 		if(ipc_reply(session, packet, size, NULL, 0)){
@@ -277,8 +300,37 @@ static void say_draw(u32 type, const ge_window *w, struct part p){
 	say(type, &b, sizeof(b.m) + row * rows * sizeof(draw_colour));
 }
 
+// The same, in memory that we share
+static bool say_shared(const ge_window *w, struct part p){
+	const size_t bytes = p.width * sizeof(draw_colour);
+	if(!wait_for_room() || shared == NULL){ // (each slot is used in turn, so then this one's been dealt with)
+		return false;
+	}
+	session_draw_shared m = { .window = w->number, .x = p.x, .y = p.y, .width = p.width, .height = p.height, .slot = slot };
+	u8 *to = shared + slot * GRAPHICS_SLOT_SIZE;
+	for(int y = 0; y < p.height; y++){
+		memcpy(to + y * bytes, row_of(w, &p, y), bytes);
+	}
+	slot = (slot + 1) % GRAPHICS_SLOTS;
+	say(SESSION_DRAW_SHARED, &m, sizeof(m));
+	return true;
+}
+
 // Rows that are many colours, in as many packets as they need
 static void say_pixels(const ge_window *w, struct part p){
+	if((size_t)p.width * p.height >= WORTH_SHARING && !asked && session.id != CAP_ALL){
+		graphics_packet m = { GRAPHICS_SHARE, 0 };
+		asked = ipc_reply(session, &m, sizeof(m), NULL, 0); // (we'll hear, some time after this)
+	}
+	const int most = SESSION_PIXELS_SHARED / p.width; // (a row of the widest window fits)
+	while(p.height > 0 && shared != NULL){
+		const struct part some = { p.x, p.y, p.width, (p.height < most) ? p.height : most };
+		if(!say_shared(w, some)){
+			break;
+		}
+		p.y += some.height;
+		p.height -= some.height;
+	}
 	const int wide = (p.width < SESSION_PIXELS) ? p.width : SESSION_PIXELS, high = SESSION_PIXELS / wide;
 	for(int y = 0; y < p.height; y += high){
 		for(int x = 0; x < p.width; x += wide){
